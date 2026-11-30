@@ -1,8 +1,11 @@
 # Развёртывание центра на ВМ Ubuntu (vesy.gti.kg)
 
-Центр — три контейнера docker-compose: `app` (FastAPI + uvicorn),
-`postgres` (PostgreSQL 16), `nginx` (обратный прокси, единственный
-порт наружу). Миграции применяет одноразовый контейнер `migrate`
+Центр — контейнеры docker-compose: `app` (FastAPI + uvicorn),
+`postgres` (PostgreSQL 16), `nginx` (обратный прокси), `rabbitmq`
+(события в АИС «СВХ»). Наружу опубликованы: 80 (nginx), 5672
+(RabbitMQ, §2а) и с 30.11.2026 `192.168.140.70:5432` (PostgreSQL —
+только для Ситуационного центра, §2в; фильтр `DOCKER-USER`, свой
+`pg_hba`, TLS). Миграции применяет одноразовый контейнер `migrate`
 при каждом запуске — `app` стартует только после их успеха.
 
 Проверено на Ubuntu 22.04/24.04. Всё выполняется по SSH от пользователя
@@ -283,6 +286,11 @@ pg_stat_activity where usename = 'situation_center'`.
 после — задать пароль (выше); иначе GRANT'ы витрины при восстановлении
 выдадут ошибки.
 
+**Правка фильтра порта** (`deploy/firewall/*`) — rsync привозит файлы, но
+в систему (`/usr/local/sbin`, systemd) их ставит только повторный
+`cd ~/vesy-gti/deploy/firewall && sudo ./install.sh` (Игорь); проверка —
+`sudo iptables -S DOCKER-USER`.
+
 **Правка `pg_hba.conf`** — файл в репозитории, на ВМ приезжает rsync'ом
 (каталог смонтирован целиком, инод не мешает); применить без перезапуска:
 `docker compose exec -T postgres psql -U ves -d ves -c "select pg_reload_conf()"`,
@@ -396,6 +404,7 @@ rsync'ом туда же, куда и дампы. Хранение фото — 
 > ```
 >
 > Восстановление из дампа: `docker compose exec -T postgres pg_restore -U ves -d ves --clean --if-exists < ~/backups/ves-ДАТА.dump`
+> В НОВЫЙ кластер (пустой том `pgdata`) — сначала роль Ситуационного центра: `CREATE ROLE situation_center LOGIN`, после восстановления — её пароль (§2в).
 > (триггеры неизменяемости и данные вернутся вместе со схемой; фото — распаковать tgz в том `photos`).
 
 ## 8. Обновление версии
