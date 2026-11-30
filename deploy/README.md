@@ -165,6 +165,137 @@ umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > ~/cus
 **Код таможенного органа** объекта — «Справочники» → объекты (админ, смена
 пишется в аудит `site_customs_code`). К боевому потоку заполнен у всех.
 
+## 2в. Ситуационный центр — чтение базы (контракт situation-center-v1)
+
+Ситуационный центр ОАО «ГТИ» (`scgti`, `192.168.6.139`) читает базу центра
+напрямую ролью `situation_center` — **только представления схемы `sc`**
+(витрина без секретов, миграция `f8a9b0c1d2e3`), по TLS с проверкой
+сертификата (`sslmode=verify-ca`). Задание S4-T2 от 30.11.2026, контракт —
+`docs/contracts/situation-center-v1.md`.
+
+Три рубежа, и все нужны:
+
+1. **Порт** `192.168.140.70:5432` (только адрес ВМ, compose). Docker
+   публикует его в обход ufw, поэтому доступ режет правило в цепочке
+   `DOCKER-USER`: к 5432 — только `192.168.6.139`, остальным `DROP`
+   (`deploy/firewall/`, служба `vesy-pg-firewall`, переживает перезагрузку
+   и перезапуск docker; сравнение по исходному адресу соединения через
+   conntrack — после DNAT адрес назначения уже контейнерный).
+2. **`pg_hba`** — свой файл `deploy/postgres/pg_hba.conf` вместо файла
+   образа: `situation_center` — только `hostssl`, только с
+   `192.168.6.139`, только к базе `ves`; `ves` и прочие — только из сети
+   docker-compose (`samenet`); остальное — `reject`.
+3. **Права роли** — только `SELECT` на `sc`, транзакции только на чтение,
+   ограничения времени и 3 соединения (миграция). Пароль задаётся отдельно.
+
+**Первый выкат (порядок важен):**
+
+```bash
+# с рабочей машины: только скрипты фильтра и сертификата — БЕЗ compose
+# (иначе новый compose лёг бы на ВМ раньше сертификата); полный код потом
+# привезёт ship.sh тем же содержимым
+ssh vesy@192.168.140.70 'mkdir -p ~/vesy-gti/deploy/firewall'
+scp deploy/firewall/* vesy@192.168.140.70:vesy-gti/deploy/firewall/
+scp deploy/pg-tls.sh vesy@192.168.140.70:vesy-gti/deploy/
+```
+
+```bash
+# на ВМ:
+# 0) бэкап БД (как перед любой операцией с боевой БД)
+cd ~/vesy-gti/deploy && docker compose exec -T postgres pg_dump -U ves -Fc ves > ~/backups/ves-$(date +%F-%H%M)-before-s4t2.dump
+# 1) фильтр порта — Игорь, под sudo, ДО публикации порта
+cd ~/vesy-gti/deploy/firewall && sudo ./install.sh
+# 2) сертификат TLS в томе ves-center_pgtls (sudo не нужен) — ДО up:
+#    без тома compose не стартует, без файлов postgres не поднимется с ssl=on
+cd ~/vesy-gti/deploy && ./pg-tls.sh
+# 3) дублей legacy-маршрута v1 по (ip, autoscale) быть не должно — иначе
+#    sc.ais_commands и «Отчёты» могут приписать отказ v1 разным весам
+docker compose exec -T postgres psql -U ves -d ves -Atc "select legacy_ip, legacy_autoscale, count(*) from scales where legacy_ip is not null group by 1, 2 having count(*) > 1"
+```
+
+Затем — выкат центра обычным порядком (§8, `ship.sh` или его шаги):
+postgres пересоздаётся с новыми параметрами (секунды простоя БД — центр
+переподключается сам; команды АИС в эти секунды могут получить отказ, как
+при любом выкате — делать в тихое время), migrate создаёт витрину `sc` и
+роль `situation_center` без пароля.
+
+**Пароль роли** — задаёт Игорь, значение в чат, команды, docs и git не
+попадает (правило №7). Файл секрета на ВМ, затем тот же файл — на `scgti`
+в `~/situation-center/deploy/secrets/vesy_db_password`:
+
+```bash
+umask 077; openssl rand -base64 33 | tr -d '/+=\n' > ~/situation-center-db-password.txt
+docker compose exec -T app uv run --no-sync python -m tools.set_role_password situation_center < ~/situation-center-db-password.txt
+```
+
+`tools/set_role_password.py` считает верификатор SCRAM-SHA-256 на своей
+стороне и отправляет в PostgreSQL его, а не пароль (в журнал и
+`pg_stat_activity` открытый пароль не попадает). Смена пароля — тем же
+порядком; старый перестаёт действовать сразу (открытые соединения живут).
+
+**Сертификат для Ситуационного центра** — только публичная часть:
+
+```bash
+./pg-tls.sh export ~/situation-center-vesy-server.crt
+./pg-tls.sh | tail -1    # SHA-256 отпечаток — для отчёта
+```
+
+**Проверки после выката** (вывод без паролей):
+
+```bash
+docker compose exec -T postgres psql -U ves -d ves -Atc "show ssl" -c "select line_number, type, database, user_name, address, auth_method, error from pg_hba_file_rules"
+ss -ltn | grep ':5432'                   # только 192.168.140.70:5432
+sudo iptables -S DOCKER-USER | grep vesy-pg-s4t2
+docker compose exec -T postgres psql -U ves -d ves -Atc "select version from sc.contract"
+```
+
+Вход `situation_center` по сети проверяется только с `scgti` (больше ни
+откуда его не пустит `pg_hba`): `SELECT version FROM sc.contract` → `1.0`;
+там же обратная проверка — вход `ves` с `scgti` получает отказ.
+Удачный вход заодно доказывает, что docker сохраняет адрес клиента
+(иначе строка `hostssl … 192.168.6.139/32` не совпала бы). Отказы
+`pg_hba` видны в `docker compose logs postgres` (`FATAL: pg_hba.conf
+rejects connection for host …`) — там же настоящий адрес, если порт с
+`scgti` открывается, а вход нет (NAT между сетями).
+
+**Что роль может сама и чего не может.** Настройки роли (только чтение,
+таймауты) — значения ПО УМОЛЧАНИЮ: роль может снять их у себя (`SET`,
+даже `ALTER ROLE situation_center RESET …`) и сменить себе пароль — так
+устроен PostgreSQL. Защита не в них, а в правах: кроме `SELECT` на `sc`
+у роли нет ничего — ни записи, ни `CREATE`, ни временных таблиц, ни
+advisory-блокировок и больших объектов (отозваны у PUBLIC в этой базе
+миграцией: блокировка ключа реестра тар остановила бы запись
+тарирований), подключений не больше 3. Читатель может держать открытую
+транзакцию — она задержит только `ALTER`/`DROP` при выкате с миграцией;
+если migrate завис — `select pid, usename, state, xact_start from
+pg_stat_activity where usename = 'situation_center'`.
+
+**При загрузке ВМ** контейнеры поднимаются раньше службы фильтра — на
+секунды порт открыт без него; держит `pg_hba` (вход только
+`situation_center` по TLS с паролем и только с адреса scgti). После
+перезагрузки проверить `systemctl status vesy-pg-firewall` и
+`docker compose ps`: если адреса 192.168.140.70 к старту docker ещё не
+было, postgres не поднимется (публикация на этом адресе) —
+`docker compose up -d`.
+
+**Восстановление дампа в НОВЫЙ кластер** (§7): роль кластерная и в дамп не
+входит — до `pg_restore` создать её (`CREATE ROLE situation_center LOGIN`),
+после — задать пароль (выше); иначе GRANT'ы витрины при восстановлении
+выдадут ошибки.
+
+**Правка `pg_hba.conf`** — файл в репозитории, на ВМ приезжает rsync'ом
+(каталог смонтирован целиком, инод не мешает); применить без перезапуска:
+`docker compose exec -T postgres psql -U ves -d ves -c "select pg_reload_conf()"`,
+затем проверить `pg_hba_file_rules` (колонка `error` пустая).
+
+**Если порт с `scgti` не открывается при верном правиле на ВМ** — его режет
+сеть между `192.168.6.0/24` и `192.168.140.0/24`: заявка системщикам на
+`192.168.6.139 → 192.168.140.70:5432/tcp`. Запасной путь без открытия
+порта (выбирает Игорь) — SSH-туннель по открытому 22: отдельный
+пользователь без оболочки с ключом
+`restrict,port-forwarding,permitopen="127.0.0.1:5432"`, порт в compose —
+`127.0.0.1:5432:5432`, строка `pg_hba` — с адресом шлюза docker-сети.
+
 ## 3. Запуск
 
 Сборка образа НА ВМ медленная — образ собирается на рабочей машине

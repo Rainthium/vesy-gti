@@ -1,0 +1,15 @@
+[Unit]
+Description=Весовая система: порт PostgreSQL центра только для Ситуационного центра (DOCKER-USER)
+Documentation=file:///home/vesy/vesy-gti/deploy/README.md
+After=docker.service
+Requires=docker.service
+# перезапуск docker перезапускает и эту службу — правила ставятся заново
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/vesy-pg-firewall.sh
+
+[Install]
+WantedBy=docker.service multi-user.target

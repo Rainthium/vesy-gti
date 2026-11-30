@@ -8,12 +8,39 @@ services:
   postgres:
     image: postgres:16
     restart: unless-stopped
+    # чтение базы Ситуационным центром (задание S4-T2, 30.11.2026; README §2в,
+    # контракт docs/contracts/situation-center-v1.md): свой pg_hba вместо
+    # файла образа, TLS с самоподписанным сертификатом из тома pgtls
+    # (создаёт deploy/pg-tls.sh ДО первого запуска с этими настройками)
+    command:
+      - postgres
+      - -c
+      - hba_file=/etc/postgresql/custom/pg_hba.conf
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/etc/postgresql/tls/server.crt
+      - -c
+      - ssl_key_file=/etc/postgresql/tls/server.key
+      - -c
+      - password_encryption=scram-sha-256
     environment:
       POSTGRES_USER: ves
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?задайте в deploy/.env}
       POSTGRES_DB: ves
+    # ТОЛЬКО на адресе ВМ (не 0.0.0.0): docker обходит ufw, поэтому доступ
+    # к порту режет правило DOCKER-USER — пропускает лишь Ситуационный
+    # центр 192.168.6.139 (deploy/firewall, ставится под sudo ДО публикации
+    # порта); вторая линия — pg_hba (роль situation_center только по TLS
+    # и только с этого адреса, ves — только из сети compose)
+    ports:
+      - "192.168.140.70:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+      # каталог, а не файл: rsync подменяет инод, а смонтированный каталог
+      # увидит новый pg_hba.conf (применить — SELECT pg_reload_conf())
+      - ./postgres:/etc/postgresql/custom:ro
+      - pgtls:/etc/postgresql/tls:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ves -d ves"]
       interval: 5s
@@ -162,3 +189,9 @@ volumes:
   pgdata:
   photos:
   rabbitmq:
+  # сертификат и ключ TLS PostgreSQL (владелец — postgres контейнера, ключ
+  # 0600); том создаёт deploy/pg-tls.sh, compose его не создаёт и без него
+  # не стартует — чтобы postgres не поднялся с ssl=on без сертификата
+  pgtls:
+    external: true
+    name: ves-center_pgtls
