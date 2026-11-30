@@ -1,5 +1,5 @@
 [Unit]
-Description=Весовая система: порт PostgreSQL центра только для Ситуационного центра (DOCKER-USER)
+Description=Весовая система: фильтр опубликованных портов центра — 5432 только Ситуационный центр, 5672 только АИС (DOCKER-USER)
 Documentation=file:///home/vesy/vesy-gti/deploy/README.md
 After=docker.service
 Requires=docker.service
